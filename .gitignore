@@ -1,0 +1,12 @@
+# private settings (passwords), also copies and backups of them
+*secrets*
+!secrets.example.h
+
+# compiled firmware contains the passwords
+build/
+*.bin
+*.elf
+*.map
+
+__pycache__/
+.vscode/

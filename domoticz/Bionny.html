@@ -1,0 +1,502 @@
+<style>
+/* Bionny page: latest values of the band, last night's sleep and history charts.
+   Copy this file to Domoticz www/templates/. The devices made by the Bionny
+   poller are found by their device ID; see IDX below to pick them yourself. */
+.bn-page {
+	--bn-text:#e0e0e0; --bn-muted:#9ab; --bn-accent:#43A4D3; --bn-surface:rgba(255,255,255,0.05);
+	--bn-deep:#338ced; --bn-light:#e76624; --bn-rem:#00a888; --bn-awake:#d28e05;
+	padding:8px 4px; color:var(--bn-text);
+}
+.bn-msg { background:var(--bn-surface); border-radius:8px; padding:10px 14px; margin-bottom:12px; }
+.bn-chips { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+.bn-chip { background:var(--bn-surface); border-radius:14px; padding:4px 12px; font-size:.82em; white-space:nowrap; color:inherit; }
+.bn-chip b { margin-left:4px; } .bn-chip span { color:var(--bn-muted); }
+.bn-page a, .bn-page a:hover, .bn-page a:focus { color:inherit; text-decoration:none; }
+.bn-tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:10px; margin-bottom:12px; }
+.bn-tile { display:block; background:var(--bn-surface); border-radius:8px; padding:8px 12px; }
+.bn-tile:hover { background:rgba(255,255,255,.09); }
+.bn-label { display:block; font-size:.78em; color:var(--bn-muted); }
+.bn-label small { font-size:.9em; opacity:.8; }
+.bn-value { display:block; font-size:1.8em; font-weight:600; line-height:1.3; }
+.bn-value small, .bn-big small { font-size:.5em; font-weight:normal; color:var(--bn-muted); margin-left:3px; }
+.bn-old { display:block; font-size:.7em; color:var(--bn-muted); }
+.bn-row { display:flex; flex-wrap:wrap; gap:12px; margin-bottom:12px; }
+.bn-card { flex:1; min-width:260px; background:var(--bn-surface); border-radius:8px; overflow:hidden; }
+.bn-card h4 { margin:0; padding:5px 14px; font-size:.78em; text-transform:uppercase; letter-spacing:1px; color:var(--bn-accent); background:rgba(255,255,255,0.12); display:flex; justify-content:space-between; gap:8px; }
+.bn-card h4 small { text-transform:none; letter-spacing:0; color:var(--bn-muted); font-size:1em; font-weight:normal; }
+.bn-body { padding:10px 14px; }
+.bn-big { font-size:2.4em; font-weight:600; line-height:1.2; }
+.bn-badge { display:inline-block; border:1px solid; border-radius:14px; padding:2px 12px; margin:6px 0; font-size:.9em; }
+.bn-note { font-size:.75em; color:var(--bn-muted); margin-top:6px; }
+.bn-stack { display:flex; gap:2px; height:10px; border-radius:5px; overflow:hidden; margin:8px 0 10px; }
+.bn-stack div { height:100%; }
+.bn-kv { width:100%; border-collapse:collapse; font-size:.88em; }
+.bn-kv td { padding:2px 0; } .bn-kv td:first-child { color:var(--bn-muted); } .bn-kv td:last-child { text-align:right; font-weight:bold; }
+.bn-dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; }
+.bn-filter { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:8px; }
+.bn-filter button { background:rgba(255,255,255,.08); border:0; color:var(--bn-text); border-radius:4px; padding:4px 14px; cursor:pointer; font-size:.85em; }
+.bn-filter button:hover { background:rgba(255,255,255,.16); }
+.bn-filter button.bn-sel { background:var(--bn-accent); color:#fff; font-weight:bold; }
+.bn-charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:12px; margin-bottom:12px; }
+.bn-chart { background:var(--bn-surface); border-radius:8px; padding:6px; min-width:0; }
+.bn-scroll { overflow-x:auto; }
+.bn-table { width:100%; border-collapse:collapse; font-size:.82em; font-variant-numeric:tabular-nums; }
+.bn-table th { color:var(--bn-muted); font-weight:normal; }
+.bn-table th, .bn-table td { padding:3px 8px; text-align:right; white-space:nowrap; border-bottom:1px solid rgba(255,255,255,.08); }
+.bn-table th:first-child, .bn-table td:first-child { text-align:left; }
+@media (max-width: 900px) {
+	.bn-charts { grid-template-columns:1fr; }
+}
+</style>
+
+<div ng-app="domoticz" ng-controller="bnCtrl" class="bn-page">
+
+	<div class="bn-msg" ng-if="message">{{message}}</div>
+
+	<div class="bn-chips">
+		<a class="bn-chip" ng-href="{{link('last_reading')}}"><span>Last reading</span><b>{{text('last_reading')}}</b></a>
+		<a class="bn-chip" ng-href="{{link('band_charge')}}"><span>Band battery</span><b>{{shown('band_charge')}}<span ng-if="has('band_charge')">%</span></b></a>
+		<a class="bn-chip" ng-href="{{link('charging')}}"><span>Charging</span><b>{{text('charging')}}</b></a>
+	</div>
+
+	<div class="bn-tiles">
+		<a class="bn-tile" ng-repeat="t in tiles" ng-href="{{link(t.key)}}">
+			<span class="bn-label">{{t.label}} <small ng-if="t.estimate">(estimate)</small></span>
+			<span class="bn-value">{{shown(t.key)}}<small ng-if="has(t.key) && t.unit">{{t.unit}}</small></span>
+			<span class="bn-old" ng-if="oldDate(t.key)">from {{oldDate(t.key)}}</span>
+		</a>
+	</div>
+
+	<div class="bn-row">
+		<div class="bn-card">
+			<h4>Blood pressure</h4>
+			<div class="bn-body">
+				<a ng-href="{{link('bp_systolic')}}">
+					<div class="bn-big">{{shown('bp_systolic')}} / {{shown('bp_diastolic')}}<small>mmHg</small></div>
+				</a>
+				<div class="bn-badge" ng-if="bp.status" ng-style="{'border-color': bp.color}">
+					<i class="fa" ng-class="bp.icon" ng-style="{color: bp.color}"></i> {{bp.status}}
+				</div>
+				<div class="bn-note" ng-if="bp.when">Measured {{bp.when}}</div>
+				<div class="bn-note">Wrist estimate, not a medical measurement.</div>
+			</div>
+		</div>
+
+		<div class="bn-card">
+			<h4>Sleep <small>{{sleep.title}}</small></h4>
+			<div class="bn-body">
+				<div class="bn-big">{{duration(sleep.total)}}</div>
+				<div class="bn-stack" ng-if="sleep.total > 0">
+					<div ng-repeat="p in sleep.parts" ng-if="p.minutes > 0" ng-style="{width: (p.minutes / sleep.total * 100) + '%', background: p.color}" title="{{p.name}} {{duration(p.minutes)}}"></div>
+				</div>
+				<table class="bn-kv">
+					<tr ng-repeat="p in sleep.parts"><td><i class="bn-dot" ng-style="{background: p.color}"></i>{{p.name}}</td><td>{{duration(p.minutes)}}</td></tr>
+					<tr ng-if="sleep.start"><td>Asleep - awake</td><td>{{sleep.start}} - {{sleep.end}}</td></tr>
+				</table>
+			</div>
+		</div>
+
+		<div class="bn-card">
+			<h4>Activity <small>{{activityTitle}}</small></h4>
+			<div class="bn-body">
+				<a ng-href="{{link('steps')}}"><div class="bn-big">{{shown('steps')}}<small>steps</small></div></a>
+				<table class="bn-kv">
+					<tr ng-repeat="a in activity"><td><a ng-href="{{link(a.key)}}">{{a.label}}</a></td><td>{{shown(a.key)}} {{has(a.key) ? a.unit : ''}}</td></tr>
+				</table>
+			</div>
+		</div>
+	</div>
+
+	<div class="bn-filter">
+		<button ng-repeat="r in ranges" ng-class="{'bn-sel': r.id === range}" ng-click="setRange(r.id)">{{r.label}}</button>
+		<button style="margin-left:auto" ng-class="{'bn-sel': showTable}" ng-click="toggleTable()"><i class="fa fa-table"></i> Daily table</button>
+	</div>
+
+	<div class="bn-card bn-scroll" ng-if="showTable" style="margin-bottom:12px">
+		<table class="bn-table">
+			<tr>
+				<th>Date</th><th>Heart rate</th><th>Resting</th><th>HRV</th><th>Stress</th><th>Lowest oxygen</th>
+				<th>Blood pressure</th><th>Sleep</th><th>Steps</th>
+			</tr>
+			<tr ng-repeat="r in table">
+				<td>{{r.date}}</td><td>{{r.heart_rate}}</td><td>{{r.resting_hr}}</td><td>{{r.hrv}}</td><td>{{r.stress}}</td>
+				<td>{{r.oxygen}}</td><td>{{r.bp}}</td><td>{{r.sleep}}</td><td>{{r.steps}}</td>
+			</tr>
+		</table>
+		<div class="bn-body bn-note">Daily averages; lowest oxygen level, longest sleep value and highest step count of each day.</div>
+	</div>
+
+	<div class="bn-charts">
+		<div class="bn-chart"><highchart config="ch.heart" style="display:block;width:100%;height:260px;"></highchart></div>
+		<div class="bn-chart"><highchart config="ch.bp" style="display:block;width:100%;height:260px;"></highchart></div>
+		<div class="bn-chart"><highchart config="ch.sleep" style="display:block;width:100%;height:260px;"></highchart></div>
+		<div class="bn-chart"><highchart config="ch.steps" style="display:block;width:100%;height:260px;"></highchart></div>
+		<div class="bn-chart"><highchart config="ch.hrv" style="display:block;width:100%;height:260px;"></highchart></div>
+		<div class="bn-chart"><highchart config="ch.stress" style="display:block;width:100%;height:260px;"></highchart></div>
+		<div class="bn-chart"><highchart config="ch.oxygen" style="display:block;width:100%;height:260px;"></highchart></div>
+		<div class="bn-chart"><highchart config="ch.battery" style="display:block;width:100%;height:260px;"></highchart></div>
+	</div>
+</div>
+
+<script>
+var app = angular.module(['bionnyApp'], []);
+app.controller('bnCtrl', function($scope, $http, $q, $interval, $timeout, livesocket) {
+
+	// ── Devices ──────────────────────────────────────────────────────────────
+	// 0 = find the device of the Bionny poller by itself. Fill in a Domoticz idx
+	// to use another device, for example when you have more than one poller.
+	var IDX = {
+		heart_rate: 0, resting_hr: 0, hrv: 0, hrv_average: 0, hrv_rhr: 0, cardio_fitness: 0, stress: 0, oxygen: 0,
+		bp_systolic: 0, bp_diastolic: 0, bp_status: 0,
+		sleep_total: 0, sleep_deep: 0, sleep_light: 0, sleep_rem: 0, sleep_awake: 0, sleep_start: 0, sleep_end: 0,
+		steps: 0, running_steps: 0, distance: 0, calories: 0, active_minutes: 0,
+		band_charge: 0, charging: 0, last_reading: 0
+	};
+	// The poller's device IDs look like BIONNY-<MAC>_<name above>
+	var DEVICE_ID = /^BIONNY-[0-9A-F]{12}_(\w+)$/i;
+	var DECIMALS = { hrv_rhr: 2, cardio_fitness: 1, distance: 2 };
+
+	$scope.tiles = [
+		{ key: 'heart_rate', label: 'Heart rate', unit: 'bpm' },
+		{ key: 'resting_hr', label: 'Resting heart rate', unit: 'bpm', estimate: true },
+		{ key: 'hrv', label: 'HRV', unit: 'ms' },
+		{ key: 'hrv_average', label: 'HRV, day average', unit: 'ms' },
+		{ key: 'hrv_rhr', label: 'HRV / RHR', unit: '', estimate: true },
+		{ key: 'cardio_fitness', label: 'Cardio fitness', unit: 'ml/kg/min', estimate: true },
+		{ key: 'stress', label: 'Stress', unit: 'score' },
+		{ key: 'oxygen', label: 'Oxygen level', unit: '%' }
+	];
+	$scope.activity = [
+		{ key: 'distance', label: 'Distance', unit: 'km' },
+		{ key: 'calories', label: 'Calories', unit: 'kcal' },
+		{ key: 'active_minutes', label: 'Active time', unit: 'min' },
+		{ key: 'running_steps', label: 'Running steps', unit: '' }
+	];
+	var STAGES = [
+		{ key: 'sleep_deep', name: 'Deep', color: '#338ced' },
+		{ key: 'sleep_light', name: 'Light', color: '#e76624' },
+		{ key: 'sleep_rem', name: 'REM', color: '#00a888' },
+		{ key: 'sleep_awake', name: 'Awake', color: '#d28e05' }
+	];
+	var BP_LOOK = {
+		'Optimal': ['#0aac23', 'fa-check-circle'], 'Normal': ['#0aac23', 'fa-check-circle'],
+		'High normal': ['#fbb315', 'fa-exclamation-circle'], 'Low': ['#fbb315', 'fa-arrow-circle-down'],
+		'High': ['#f18a59', 'fa-exclamation-triangle'], 'Very high': ['#dc3c3d', 'fa-exclamation-triangle']
+	};
+
+	$scope.ranges = [ { id: 'day', label: 'Day' }, { id: 'month', label: 'Month' }, { id: 'year', label: 'Year' } ];
+	$scope.range = 'day';
+	try { $scope.range = localStorage.getItem('bn_range') || 'day'; } catch (e) {}
+	$scope.message = '';
+	$scope.showTable = false;
+	$scope.table = [];
+	$scope.bp = {};
+	$scope.sleep = { title: '', total: null, parts: [] };
+	$scope.activityTitle = '';
+
+	var devices = {};     // key -> device as returned by getdevices
+	var nights = [];      // sleep history of the last month, oldest first
+
+	// ── Helpers ──────────────────────────────────────────────────────────────
+	function num(v) {
+		if (v === null || v === undefined) return null;
+		var n = parseFloat(String(v).replace(',', '.'));
+		return isFinite(n) ? n : null;
+	}
+	function pad(n) { return (n < 10 ? '0' : '') + n; }
+	function today() { var d = new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+	function chartMs(s) {   // server-local "YYYY-MM-DD[ HH:MM]" -> time on a UTC chart axis
+		var m = /^(\d{4})-(\d\d)-(\d\d)(?: (\d\d):(\d\d))?/.exec(s || '');
+		return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0)) : null;
+	}
+	function value(key) { return devices[key] ? num(devices[key].Data) : null; }
+	$scope.has = function(key) { return value(key) !== null; };
+	$scope.shown = function(key) {
+		var v = value(key);
+		return v === null ? '--' : v.toFixed(DECIMALS[key] || 0);
+	};
+	$scope.text = function(key) { var d = devices[key]; return d && d.Data ? d.Data : '--'; };
+	$scope.link = function(key) { return IDX[key] ? '#/Devices/' + IDX[key] + '/Log' : ''; };
+	$scope.oldDate = function(key) {
+		var d = devices[key], date = d && d.LastUpdate ? String(d.LastUpdate).substring(0, 10) : '';
+		return date && date !== today() ? date : '';
+	};
+	$scope.duration = function(minutes) {
+		if (minutes === null || minutes === undefined) return '--';
+		var m = Math.round(minutes);
+		return Math.floor(m / 60) + ' h ' + pad(m % 60) + ' m';
+	};
+
+	// ── Latest values ────────────────────────────────────────────────────────
+	function buildCards() {
+		var status = devices.bp_status ? String(devices.bp_status.Data || '').replace(/ \(.*$/, '') : '';
+		var look = BP_LOOK[status];
+		$scope.bp = {
+			status: look ? status : '',
+			color: look ? look[0] : '',
+			icon: look ? look[1] : '',
+			when: devices.bp_systolic ? String(devices.bp_systolic.LastUpdate || '').substring(0, 16) : ''
+		};
+
+		// Around midnight the poller sets the day's values to 0: then show the last night.
+		var live = value('sleep_total');
+		var night = nights.length ? nights[nights.length - 1] : null;
+		if (live > 0) {
+			var date = String(devices.sleep_total.LastUpdate || '').substring(0, 10);
+			$scope.sleep = {
+				title: date === today() ? 'last night' : date,
+				total: live,
+				parts: STAGES.map(function(s) { return { name: s.name, color: s.color, minutes: value(s.key) }; }),
+				start: devices.sleep_start ? devices.sleep_start.Data : '',
+				end: devices.sleep_end ? devices.sleep_end.Data : ''
+			};
+		} else {
+			$scope.sleep = {
+				title: night ? night.date : 'no data yet',
+				total: night ? night.total : null,
+				parts: STAGES.map(function(s) { return { name: s.name, color: s.color, minutes: night ? night[s.key] : null }; })
+			};
+		}
+		$scope.activityTitle = $scope.oldDate('steps') || 'today';
+	}
+
+	function loadLive() {
+		var ids = Object.keys(IDX).map(function(k) { return IDX[k]; }).filter(Boolean);
+		if (!ids.length) return;
+		livesocket.getJson('json.htm?type=command&param=getdevices&rid=' + ids.join(','), function(data) {
+			var by = {};
+			((data && data.result) || []).forEach(function(d) { by[String(d.idx)] = d; });
+			Object.keys(IDX).forEach(function(k) { devices[k] = by[String(IDX[k])] || null; });
+			buildCards();
+			liveSteps();
+		});
+	}
+
+	// Look the devices up by their ID; a used and recently updated one wins.
+	function discover(done) {
+		if (Object.keys(IDX).every(function(k) { return IDX[k]; })) return done();
+		livesocket.getJson('json.htm?type=command&param=getdevices&filter=all&used=all', function(data) {
+			var best = {};
+			function rank(d) { return (d.Used ? '1' : '0') + String(d.LastUpdate || ''); }
+			((data && data.result) || []).forEach(function(d) {
+				var m = DEVICE_ID.exec(d.ID || '');
+				if (!m) return;
+				var key = m[1].toLowerCase();
+				if (!best[key] || rank(d) > rank(best[key])) best[key] = d;
+			});
+			Object.keys(IDX).forEach(function(k) { if (!IDX[k] && best[k]) IDX[k] = Number(best[k].idx); });
+			if (!Object.keys(IDX).some(function(k) { return IDX[k]; })) {
+				$scope.message = 'No Bionny devices found. Is the poller connected to the MQTT Auto Discovery gateway? ' +
+					'You can also fill in the device idx numbers in this page (IDX).';
+			}
+			done();
+		});
+	}
+
+	// ── History ──────────────────────────────────────────────────────────────
+	function history(key, range) {
+		if (!IDX[key]) return $q.when([]);
+		return $http.get('json.htm?type=command&param=graph&sensor=Percentage&idx=' + IDX[key] + '&range=' + range)
+			.then(function(r) { return (r.data && r.data.result) || []; }, function() { return []; });
+	}
+	function histories(keys, range) {
+		var all = {};
+		keys.forEach(function(k) { all[k] = history(k, range); });
+		return $q.all(all);
+	}
+	// [time, value] pairs. In the day view a pause of over 70 minutes breaks the line.
+	function points(rows, field, gaps) {
+		var out = [], last = null;
+		rows.forEach(function(row) {
+			var x = chartMs(row.d), y = num(row[field]);
+			if (x === null || y === null) return;
+			if (gaps && last !== null && x - last > 70 * 60000) out.push([last + 60000, null]);
+			out.push([x, y]);
+			last = x;
+		});
+		return out;
+	}
+
+	var axisStyle = { color: 'rgba(200,200,200,0.6)', fontSize: '0.75em' };
+	function base(title, unit, series) {
+		return {
+			chart: { backgroundColor: 'transparent', zooming: { type: 'x' } },
+			credits: { enabled: false },
+			exporting: { enabled: false },
+			title: { text: title, align: 'left', style: { color: '#e0e0e0', fontSize: '0.9em' } },
+			legend: { enabled: series.length > 1, itemStyle: { color: '#ccc' }, itemHoverStyle: { color: '#fff' } },
+			tooltip: { shared: true, valueSuffix: unit ? ' ' + unit : '' },
+			xAxis: { type: 'datetime', crosshair: { color: 'rgba(67,164,211,0.4)', width: 1 }, labels: { style: axisStyle }, lineColor: '#474747', tickColor: '#474747' },
+			// minRange keeps a few ticks around a line that hardly moves
+			yAxis: { title: { text: null }, labels: { style: axisStyle }, gridLineColor: 'rgba(255,255,255,0.08)', allowDecimals: false, minRange: 10 },
+			plotOptions: { series: { lineWidth: 2, marker: { radius: 4, symbol: 'circle' } } },
+			series: series
+		};
+	}
+	// explicit ids: highcharts-ng diffs series by id
+	function series(id, name, color, type) {
+		return { id: id, name: name, type: type || 'line', color: color, data: [] };
+	}
+
+	var LINES = {
+		heart: { title: 'Heart rate', unit: 'bpm', keys: ['heart_rate', 'resting_hr'], names: ['Heart rate', 'Resting (estimate)'] },
+		bp: { title: 'Blood pressure', unit: 'mmHg', keys: ['bp_systolic', 'bp_diastolic'], names: ['Systolic', 'Diastolic'] },
+		hrv: { title: 'Heart rate variability', unit: 'ms', keys: ['hrv'], names: ['HRV'] },
+		stress: { title: 'Stress', unit: '', keys: ['stress'], names: ['Stress'] },
+		oxygen: { title: 'Oxygen level', unit: '%', keys: ['oxygen'], names: ['Oxygen'] },
+		battery: { title: 'Band battery', unit: '%', keys: ['band_charge'], names: ['Battery'] }
+	};
+	var COLORS = ['#338ced', '#e76624'];
+	var DAY_FORMAT = '%a %e %b %Y';
+
+	$scope.ch = {};
+	Object.keys(LINES).forEach(function(name) {
+		var c = LINES[name];
+		$scope.ch[name] = base(c.title, c.unit, c.keys.map(function(k, i) { return series('bn_' + k, c.names[i], COLORS[i]); }));
+	});
+	$scope.ch.oxygen.yAxis.max = 100;      // both are percentages
+	$scope.ch.battery.yAxis.max = 100;
+	$scope.ch.battery.yAxis.min = 0;
+	$scope.ch.sleep = base('Sleep per night', 'h',STAGES.map(function(s) { return series('bn_' + s.key, s.name, s.color, 'column'); }));
+	$scope.ch.sleep.yAxis.reversedStacks = false;    // deep at the bottom
+	$scope.ch.sleep.yAxis.min = 0;
+	$scope.ch.sleep.yAxis.minRange = 8;
+	$scope.ch.sleep.tooltip.xDateFormat = DAY_FORMAT;
+	$scope.ch.sleep.tooltip.pointFormatter = function() {   // hours and minutes
+		return '<span style="color:' + this.series.color + '">●</span> ' + this.series.name +
+			': <b>' + $scope.duration(this.y * 60) + '</b><br/>';
+	};
+	$scope.ch.sleep.plotOptions.column = { stacking: 'normal', maxPointWidth: 24, borderWidth: 1, borderColor: '#0a1428' };
+	$scope.ch.steps = base('Steps per day', 'steps', [series('bn_steps', 'Steps', COLORS[0], 'column')]);
+	$scope.ch.steps.tooltip.xDateFormat = DAY_FORMAT;
+	$scope.ch.steps.yAxis.min = 0;
+	$scope.ch.steps.plotOptions.column = { maxPointWidth: 24, borderWidth: 0, borderRadius: 3 };
+
+	var request = 0;   // answers of an earlier range are ignored
+
+	function loadLines() {
+		var mine = ++request, range = $scope.range, day = range === 'day';
+		Object.keys(LINES).forEach(function(name) {
+			var c = LINES[name];
+			histories(c.keys, range).then(function(rows) {
+				if (mine !== request) return;
+				c.keys.forEach(function(k, i) {
+					var data = points(rows[k], day ? 'v' : 'v_avg', day);
+					$scope.ch[name].series[i].data = data;
+					$scope.ch[name].series[i].marker = { enabled: data.length <= 40 };
+				});
+				$scope.ch[name].title.text = c.title + (day ? '' : ' (daily average)');
+				$scope.ch[name].tooltip.xDateFormat = day ? '%a %H:%M' : DAY_FORMAT;
+			});
+		});
+		loadDaily(mine);
+	}
+
+	// Sleep and steps have one value per day: the highest one logged that day.
+	function loadDaily(mine) {
+		var range = $scope.range === 'year' ? 'year' : 'month';
+		var since = $scope.range === 'day' ? chartMs(today()) - 13 * 86400000 : 0;
+		function perDay(rows, scale, skipZero) {
+			return points(rows, 'v_max', false)
+				.filter(function(p) { return p[0] >= since && (!skipZero || p[1] > 0); })
+				.map(function(p) { return [p[0], p[1] / scale]; });
+		}
+		histories(STAGES.map(function(s) { return s.key; }), range).then(function(rows) {
+			if (mine !== request) return;
+			STAGES.forEach(function(s, i) { $scope.ch.sleep.series[i].data = perDay(rows[s.key], 60, false); });
+		});
+		histories(['steps'], range).then(function(rows) {
+			if (mine !== request) return;
+			$scope.ch.steps.series[0].data = perDay(rows.steps, 1, false);
+			liveSteps();
+		});
+	}
+
+	// The history is logged every 5 minutes: let today's bar follow the latest value.
+	function liveSteps() {
+		var now = value('steps');
+		if (now === null || $scope.oldDate('steps')) return;
+		var x = chartMs(today()), data = $scope.ch.steps.series[0].data;
+		var last = data.length ? data[data.length - 1] : null;
+		if (last && last[0] === x) {
+			if (now > last[1]) $scope.ch.steps.series[0].data = data.slice(0, -1).concat([[x, now]]);
+		} else if (now > 0 && (!last || last[0] < x)) {
+			$scope.ch.steps.series[0].data = data.concat([[x, now]]);
+		}
+	}
+
+	function loadNights() {
+		var keys = ['sleep_total'].concat(STAGES.map(function(s) { return s.key; }));
+		histories(keys, 'month').then(function(rows) {
+			var by = {};
+			keys.forEach(function(k) {
+				rows[k].forEach(function(row) {
+					var date = String(row.d).substring(0, 10);
+					by[date] = by[date] || { date: date };
+					by[date][k] = num(row.v_max);
+				});
+			});
+			nights = Object.keys(by).sort()
+				.map(function(d) { by[d].total = by[d].sleep_total; return by[d]; })
+				.filter(function(n) { return n.total > 0; });
+			buildCards();
+		});
+	}
+
+	function loadTable() {
+		var keys = ['heart_rate', 'resting_hr', 'hrv', 'stress', 'oxygen', 'bp_systolic', 'bp_diastolic', 'sleep_total', 'steps'];
+		var field = { oxygen: 'v_min', sleep_total: 'v_max', steps: 'v_max' };
+		histories(keys, 'month').then(function(rows) {
+			var by = {};
+			keys.forEach(function(k) {
+				rows[k].forEach(function(row) {
+					var date = String(row.d).substring(0, 10), v = num(row[field[k] || 'v_avg']);
+					by[date] = by[date] || { date: date };
+					if (v !== null) by[date][k] = Math.round(v);
+				});
+			});
+			$scope.table = Object.keys(by).sort().reverse().map(function(d) {
+				var r = by[d];
+				r.bp = r.bp_systolic ? r.bp_systolic + ' / ' + r.bp_diastolic : '';
+				r.sleep = r.sleep_total ? $scope.duration(r.sleep_total) : '';
+				return r;
+			});
+		});
+	}
+
+	$scope.setRange = function(range) {
+		$scope.range = range;
+		try { localStorage.setItem('bn_range', range); } catch (e) {}
+		loadLines();
+	};
+	$scope.toggleTable = function() {
+		$scope.showTable = !$scope.showTable;
+		if ($scope.showTable) loadTable();
+	};
+
+	// ── Start / refresh ──────────────────────────────────────────────────────
+	var timers = [], pending = false, gone = false;
+	function loadHistory() {
+		loadLines();
+		loadNights();
+		if ($scope.showTable) loadTable();
+	}
+	discover(function() {
+		if (gone) return;
+		loadLive();
+		loadHistory();
+		timers.push($interval(loadLive, 60000));
+		timers.push($interval(loadHistory, 5 * 60000));
+	});
+	$scope.$on('device_update', function(e, dev) {
+		var ours = Object.keys(IDX).some(function(k) { return String(IDX[k]) === String(dev.idx); });
+		if (!ours || pending) return;
+		pending = true;
+		$timeout(function() { pending = false; loadLive(); }, 1000);
+	});
+	$scope.$on('$destroy', function() {
+		gone = true;
+		timers.forEach(function(t) { $interval.cancel(t); });
+	});
+});
+</script>
