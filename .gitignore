@@ -1,8 +1,9 @@
-# private settings (passwords), also copies and backups of them
+# the device password for uploads, also copies of it
+ota_password*
+# private settings files, such as the secrets.h of earlier versions
 *secrets*
-!secrets.example.h
 
-# compiled firmware contains the passwords
+# compiled firmware
 build/
 *.bin
 *.elf

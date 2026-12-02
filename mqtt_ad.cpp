@@ -5,7 +5,6 @@
 #include <WiFi.h>
 
 #include "app.h"
-#include "coordination.h"
 
 static const uint32_t RECONNECT_MS = 30000;
 static const uint32_t SLEEP_SETTLE_MINUTES = 60;
@@ -23,13 +22,7 @@ static bool birthSeen = false;
 static uint32_t birthAt = 0;
 static int32_t dayShown = -1;  // day of the totals last published, -1 = none or reset
 
-// Sharing the band (SHARED_ID).
-static Coordination others;
-static String sharedTopic;
-static time_t ownReadAt = 0;
-static bool announcePending = false;  // a reading the others were not told about
-
-static bool isShared() { return strlen(SHARED_ID) > 0; }
+static uint32_t pollMs() { return settings.pollMinutes * 60000UL; }
 
 // Only the values that belong to one day; Domoticz skips the missing fields.
 static const char *ZERO_TOTALS =
@@ -117,8 +110,8 @@ void readingToJson(const Reading &r, JsonDocument &doc) {
     }
     // Uth-Sorensen estimate: 15.3 x maximum / resting heart rate, with the
     // maximum taken as 208 - 0.7 x age. Not the app's own figure.
-    if (BIRTH_YEAR > 1900 && timed) {
-      const float maximum = 208.0f - 0.7f * (local.tm_year + 1900 - BIRTH_YEAR);
+    if (settings.birthYear > 1900 && timed) {
+      const float maximum = 208.0f - 0.7f * (local.tm_year + 1900 - (int)settings.birthYear);
       doc["cardio_fitness"] = serialized(String(15.3f * maximum / r.restingHr, 1));
     }
   }
@@ -197,7 +190,7 @@ static bool publishDiscovery(const Entity &entity) {
 
   String payload;
   serializeJson(doc, payload);
-  const String topic = String(MQTT_CONFIG) + "/" + entity.component + "/" + deviceId + "/" +
+  const String topic = String(settings.mqttPrefix) + "/" + entity.component + "/" + deviceId + "/" +
                        entity.id + "/config";
   return mqtt.publish(topic.c_str(), payload.c_str(), true);
 }
@@ -221,40 +214,23 @@ static bool publishZeros() {
   return true;
 }
 
-// Totals of today that another poller published are on show: they must not be
-// taken for an older day's and reset to 0. Not from RESET_AT on, or the reset
-// would repeat.
-static void adoptOthersDay(const struct tm &now) {
-  struct tm read;
-  if (secondsOfDay(now) < RESET_AT && localTimeOf(others.readAt, read) &&
-      dayNumber(read) == dayNumber(now)) {
-    setDayShown(dayNumber(now));
-  }
-}
-
 // Send the latest reading if it has not gone out yet and is still current.
-// Just before midnight, or when another poller has read the band since, only a
-// blood pressure result goes out: it is not a total of the day.
+// Around midnight only a blood pressure result goes out: it is not a total of
+// the day.
 static void publishPending() {
   if (!statePending || !mqtt.connected()) return;
-  bool stale = millis() - lastReadingMs > POLL_SECONDS * 3000UL;
+  bool stale = millis() - lastReadingMs > 3 * pollMs();
   bool quiet = false;
   struct tm now, read;
   const bool clockSet = localTimeOf(time(nullptr), now);
   if (clockSet && localTimeOf(lastReading.readAt, read)) {
     stale = stale || dayNumber(read) != dayNumber(now);
-    quiet = secondsOfDay(now) >= QUIET_FROM;
+    // After midnight the band may still count the old day, so a reading taken
+    // then does not count even when it goes out later.
+    quiet = secondsOfDay(now) >= QUIET_FROM || secondsOfDay(now) < QUIET_UNTIL ||
+            secondsOfDay(read) < QUIET_UNTIL;
   }
-  if (clockSet) {
-    others.checkClock(time(nullptr));
-    adoptOthersDay(now);
-  }
-  // Another poller has read the band since: don't put older values over its.
-  // Compared by the end of the readings, as that is what the pollers tell.
-  const bool overtaken = ownReadAt != 0 && others.readAt > ownReadAt;
-  stale = stale || (overtaken && others.bpAt > ownReadAt);  // measured since, too
-  const bool bpOnly = quiet || overtaken;
-  if (stale || (bpOnly && (repeating || lastReading.systolic == 0))) {
+  if (stale || (quiet && (repeating || lastReading.systolic == 0))) {
     statePending = false;  // would be logged as a value of the wrong time or day
     return;
   }
@@ -262,7 +238,7 @@ static void publishPending() {
   // earlier day's sleep stays when this reading has none.
   if (clockSet && dayShown >= 0 && dayShown != dayNumber(now) && !publishZeros()) return;
   JsonDocument doc;
-  if (bpOnly) {
+  if (quiet) {
     bloodPressureToJson(lastReading.systolic, lastReading.diastolic, doc);
   } else {
     readingToJson(lastReading, doc);
@@ -283,7 +259,7 @@ static void publishPending() {
   // Not retained: after a restart Domoticz would log an old reading as new.
   if (mqtt.publish(stateTopic.c_str(), json.c_str(), false)) {
     statePending = false;
-    if (clockSet && !bpOnly) setDayShown(dayNumber(now));
+    if (clockSet && !quiet) setDayShown(dayNumber(now));
     Serial.println("Published to MQTT");
   } else {
     Serial.println("MQTT publish failed");
@@ -295,113 +271,14 @@ static void publishPending() {
 // the new day's values.
 static void resetTotals() {
   struct tm now;
-  if (!mqtt.connected() || !localTimeOf(time(nullptr), now)) return;
-  adoptOthersDay(now);
-  if (dayShown < 0) return;
+  if (dayShown < 0 || !mqtt.connected() || !localTimeOf(time(nullptr), now)) return;
   if (dayNumber(now) == dayShown && secondsOfDay(now) < RESET_AT) return;
   publishZeros();
 }
 
-// What another poller tells about the band.
-static void onShared(const uint8_t *payload, unsigned int length) {
-  JsonDocument doc;
-  if (deserializeJson(doc, reinterpret_cast<const char *>(payload), length)) return;
-  const char *by = doc["by"] | "";
-  if (*by == '\0') return;
-  const time_t busy = doc["busy"].as<uint32_t>();
-  const time_t read = doc["read"].as<uint32_t>();
-  const time_t bp = doc["bp"].as<uint32_t>();
-  const time_t now = time(nullptr);
-  struct tm local;
-  others.receive(ownId, by, busy, read, bp, localTimeOf(now, local) ? now : 0);
-}
-
-// Tell the other pollers. Only a reading is retained, so that a poller that
-// (re)connects learns about the newest one.
-static bool announce(time_t busy, time_t read, bool retain) {
-  JsonDocument doc;
-  doc["by"] = ownId;
-  doc["busy"] = (uint32_t)busy;
-  doc["read"] = (uint32_t)read;
-  doc["bp"] = (uint32_t)others.bpAt;
-  String json;
-  serializeJson(doc, json);
-  return mqtt.publish(sharedTopic.c_str(), json.c_str(), retain);
-}
-
-static void announceReading() {
-  if (!announcePending || !mqtt.connected()) return;
-  // Overtaken by a newer reading, only the blood pressure time is still news.
-  const bool newest = others.readAt <= ownReadAt;
-  if (announce(0, newest ? ownReadAt : 0, newest)) announcePending = false;
-}
-
-uint32_t mqttHoldOff() {
-  const time_t now = time(nullptr);
-  struct tm local;
-  if (!isShared() || !mqtt.connected() || !localTimeOf(now, local)) return 0;
-  others.checkClock(now);
-  return others.holdOff(now, secondsOfDay(local), POLL_SECONDS, FINAL_POLL_AT);
-}
-
-bool mqttBpRecent() {
-  const time_t now = time(nullptr);
-  struct tm local;
-  if (!isShared() || !localTimeOf(now, local)) return false;
-  others.checkClock(now);
-  return others.bpRecent(now, BP_MINUTES * 60UL);
-}
-
-bool mqttClaimBand(int rssi, bool forced) {
-  if (!isShared() || !mqtt.connected()) return true;
-  if (!forced) {
-    // Wait according to the signal while listening to the others.
-    const uint32_t start = millis();
-    do {
-      if (!mqtt.loop()) return true;
-      delay(20);
-    } while (network.available() || millis() - start < Coordination::headStartMs(rssi));
-    if (mqttHoldOff() > 0) return false;
-  }
-  const time_t now = time(nullptr);
-  struct tm local;
-  if (localTimeOf(now, local)) announce(now, 0, false);
-  return true;
-}
-
-void mqttBandDone(bool read, bool measured) {
-  const time_t now = time(nullptr);
-  struct tm local;
-  if (!isShared() || !localTimeOf(now, local)) return;
-  if (measured) others.bpAt = now;
-  if (read) {
-    ownReadAt = now;
-    announcePending = true;
-    announceReading();
-  } else if (mqtt.connected()) {
-    announce(0, 0, false);
-  }
-}
-
-String mqttSharedNote() {
-  if (!isShared()) return "";
-  String note = String("Shared, this poller is ") + ownId;
-  const time_t now = time(nullptr);
-  struct tm local;
-  if (others.readAt != 0 && localTimeOf(now, local) && now >= others.readAt) {
-    note += String("; ") + others.readBy + " read the band " + ageText(now - others.readAt) + " ago";
-  }
-  return note;
-}
-
-// Subscriptions: the other pollers, and <prefix>/status, where Home Assistant
-// (and Domoticz) announce that they have started. Called from mqtt.loop(), so
-// only note things here.
-static void onMessage(char *topic, uint8_t *payload, unsigned int length) {
-  if (isShared() && sharedTopic == topic) {
-    onShared(payload, length);
-    return;
-  }
+// The only subscription: <prefix>/status, where Home Assistant (and Domoticz)
+// announce that they have started. Called from mqtt.loop(), so only note it.
+static void onMessage(char *, uint8_t *payload, unsigned int length) {
   if (length != 6 || memcmp(payload, "online", 6) != 0) return;
   birthSeen = true;
   birthAt = millis();
@@ -412,33 +289,30 @@ static void answerBirth() {
   if (!birthSeen || millis() - birthAt < BIRTH_DELAY_MS) return;
   birthSeen = false;
   // Only the current reading: an older one would be logged as new again.
-  if (!haveReading || statePending || millis() - lastReadingMs > (POLL_SECONDS + 120) * 1000UL) return;
+  if (!haveReading || statePending || millis() - lastReadingMs > pollMs() + 120000UL) return;
   statePending = true;
   repeating = true;
 }
 
 void mqttBegin() {
-  stateTopic = strlen(MQTT_TOPIC) > 0 ? MQTT_TOPIC : "bionny/state";
+  stateTopic = settings.mqttTopic;
   availabilityTopic = stateTopic + "/availability";
-  if (isShared()) availabilityTopic += String("/") + ownId;  // one per poller
-  sharedTopic = stateTopic + "/shared";
   Preferences prefs;
   if (prefs.begin("bionny", false)) {
     dayShown = prefs.getInt("day_shown", -1);
     prefs.end();
   }
   mqtt.setBufferSize(2048);
-  mqtt.setKeepAlive(240);  // a poll with a measurement blocks the loop for a while
+  mqtt.setKeepAlive(60);
   mqtt.setSocketTimeout(5);
   mqtt.setCallback(onMessage);
 }
 
 void mqttLoop() {
-  if (strlen(MQTT_HOST) == 0 || WiFi.status() != WL_CONNECTED) return;
+  if (settings.slave || settings.mqttHost[0] == '\0' || !netUp()) return;
   static bool wasConnected = false;
   if (mqtt.loop()) {
     wasConnected = true;
-    announceReading();
     answerBirth();
     publishPending();
     resetTotals();
@@ -453,9 +327,9 @@ void mqttLoop() {
   attempted = true;
   lastAttempt = millis();
 
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
-  const char *user = strlen(MQTT_USER) > 0 ? MQTT_USER : nullptr;
-  const char *password = user ? MQTT_PASSWORD : nullptr;
+  mqtt.setServer(settings.mqttHost, settings.mqttPort);
+  const char *user = settings.mqttUser[0] != '\0' ? settings.mqttUser : nullptr;
+  const char *password = user ? settings.mqttPassword : nullptr;
   Serial.println("MQTT: connecting ...");
   if (!mqtt.connect(ownId, user, password, availabilityTopic.c_str(), 1, true, "offline")) {
     Serial.printf("MQTT: failed, state %d\n", mqtt.state());
@@ -467,10 +341,9 @@ void mqttLoop() {
   }
   // After discovery, so that no older configuration is still in effect.
   mqtt.publish(availabilityTopic.c_str(), "online", true);
-  mqtt.subscribe((String(MQTT_CONFIG) + "/status").c_str());
-  if (isShared()) mqtt.subscribe(sharedTopic.c_str());
-  // Take in the retained messages before publishing anything. An "online" that
-  // arrives at once is an old one: forget it.
+  mqtt.subscribe((String(settings.mqttPrefix) + "/status").c_str());
+  // An "online" that arrives at once is an old, retained one: take it in and
+  // forget it.
   for (const uint32_t start = millis(); millis() - start < 1000 && mqtt.loop();) delay(10);
   birthSeen = false;
   publishPending();
@@ -492,7 +365,7 @@ void mqttStop() {
 }
 
 const char *mqttStatus() {
-  if (strlen(MQTT_HOST) == 0) return "not configured";
+  if (settings.mqttHost[0] == '\0') return "not configured";
   if (mqtt.connected()) return "connected";
   switch (mqtt.state()) {
     case MQTT_CONNECT_BAD_CREDENTIALS:

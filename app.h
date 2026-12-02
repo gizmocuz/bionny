@@ -5,35 +5,9 @@
 #include <ArduinoJson.h>
 
 #include "config.h"
-
-// A value of 0 means "not available" for everything below the first block.
-struct Reading {
-  String address;
-  String firmware;
-  int rssi;
-  uint8_t battery;
-  bool charging;
-  uint32_t steps;
-  uint32_t runningSteps;
-  uint32_t calories;  // raw value from the band
-  uint32_t distance;  // metres
-  uint32_t activeMinutes;
-  time_t readAt;  // 0 while the clock is not set
-
-  uint8_t heartRate;  // latest, bpm
-  uint8_t restingHr;  // estimate from today's lowest samples
-  uint8_t hrv;        // latest, ms
-  uint8_t hrvAverage;
-  uint8_t stress;  // latest score
-  uint8_t oxygen;  // latest, %
-
-  bool hasSleep;  // last night
-  uint16_t sleepDeep, sleepLight, sleepRem, sleepAwake;  // minutes
-  uint16_t sleepStart, sleepEnd;                         // minutes after midnight
-
-  // Only set by a reading that measured the blood pressure.
-  uint8_t systolic, diastolic;
-};
+#include "reading.h"
+#include "scheduler.h"
+#include "settings.h"
 
 struct BloodPressure {
   uint8_t systolic, diastolic;
@@ -56,14 +30,23 @@ struct Entity {
 extern const Entity ENTITIES[];
 extern const size_t ENTITY_COUNT;
 
-// The band's totals restart at midnight, while Domoticz keeps logging the last
-// value it got. So, in seconds of the local day:
-static const uint32_t FINAL_POLL_AT = 23 * 3600 + 48 * 60;  // last reading of the day
-static const uint32_t QUIET_FROM = 23 * 3600 + 54 * 60;     // no day values published
-static const uint32_t RESET_AT = 23 * 3600 + 57 * 60;       // totals published as 0
-static const uint32_t QUIET_UNTIL = 5 * 60;                 // no polling just after midnight
+// Work for the Bluetooth task, and what it brings back.
+struct BandJob {
+  TaskKind kind;
+  uint32_t id;
+  bool bp;
+  char band[18];  // the band's address, "" = by name
+};
 
-// False while the clock has not been set by NTP.
+struct BandOutcome {
+  BandJob job;
+  bool ok;             // the band was heard (scan) or read
+  uint32_t startedMs;
+  time_t startedAt;    // as the clock was then
+  Reading reading;     // a scan only fills in rssi
+};
+
+// False while the clock has not been set.
 inline bool localTimeOf(time_t when, struct tm &out) {
   if (when < 1700000000) return false;
   localtime_r(&when, &out);
@@ -91,26 +74,63 @@ inline String ageText(unsigned long seconds) {
   return text;
 }
 
-enum BandResult {
-  BAND_READ,
-  BAND_FAILED,         // not found, or the reading did not work
-  BAND_LEFT_TO_OTHER,  // another poller reads it
-};
-
 extern char ownId[24];     // BIONNY-<MAC> of this ESP32
-extern char deviceId[24];  // the ID published: ownId, or SHARED_ID
+extern char deviceId[24];  // the ID published
 extern Reading lastReading;
 extern uint32_t lastReadingMs;
 extern bool haveReading;
+extern char lastReader[32];  // name of the poller that read it
 extern BloodPressure lastBp;  // systolic 0 = none yet
 extern const char *bpStatus;  // outcome of the last blood pressure request
-extern bool pollRequested;
-extern bool bpRequested;
 
-// band.cpp
+// settings.cpp
+extern Settings settings;
+void settingsLoad();
+bool settingsStore(const Settings &s);
+void settingsClear();
+
+// net.cpp
+void netBegin();
+void netLoop();
+bool netUp();          // on the saved network
+bool netPortalOpen();  // the setup network is open
+void netPortalUsed();  // someone is on the settings page
+
+// band.cpp, only to be called by the Bluetooth task (bandBegin: before it runs)
 void bandBegin();
-// forced: asked for on this poller, so it does not give way to others.
-BandResult bandPoll(Reading &reading, bool measureBp, bool forced);
+bool bandScan(const char *address, int &rssi);  // listens only
+bool bandRead(const char *address, Reading &reading, bool measureBp);
+void bandAbort();  // from any task: end a measurement early
+
+// ble_task.cpp
+void bleBegin();
+bool bleBusy();
+bool bleStart(const BandJob &job);  // false while busy
+bool bleResult(BandOutcome &outcome);
+
+// master.cpp
+void masterBegin();
+void masterLoop();
+void masterRequest(bool bp);
+int masterAnswer(const String &body, const String &signature, String &answer,
+                 String &answerSignature);
+const Node *masterNode(int index);  // nullptr: no poller in that place
+bool masterIsReader(int index);
+bool masterOnline(int index);
+bool masterReading();
+uint32_t masterSecondsToNext();
+
+// slave.cpp
+void slaveLoop();
+void slaveRequest(bool bp);
+bool slaveConnected();  // the master answered recently
+String slaveStatus();   // of the connection to the master
+
+// A button: read the band now, with or without blood pressure.
+inline void pollerRequest(bool bp) {
+  if (settings.slave) slaveRequest(bp);
+  else masterRequest(bp);
+}
 
 // mqtt_ad.cpp
 void mqttBegin();
@@ -120,13 +140,8 @@ void mqttStop();
 const char *mqttStatus();
 void readingToJson(const Reading &reading, JsonDocument &doc);
 void bloodPressureToJson(uint8_t systolic, uint8_t diastolic, JsonDocument &doc);
-// Sharing the band with other pollers; without SHARED_ID these do nothing.
-uint32_t mqttHoldOff();  // seconds to leave the band alone, 0 = go ahead
-bool mqttBpRecent();     // another measurement is not yet due
-bool mqttClaimBand(int rssi, bool forced);  // false = another poller takes it
-void mqttBandDone(bool read, bool measured);
-String mqttSharedNote();  // for the web page
 
 // web.cpp
 void webBegin();
 void webLoop();
+bool webRestarting();  // new settings were saved: start nothing new

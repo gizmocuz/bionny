@@ -3,11 +3,13 @@
 usage:
     python upload.py                         build only
     python upload.py --usb COM3              upload by cable (hold BOOT)
-    python upload.py --ota                   upload over WiFi
-    python upload.py --ota 192.168.1.50      ... to a given address
+    python upload.py --ota                   upload over WiFi to bionny-poller.local
+    python upload.py --ota 192.168.1.50      ... to another name or address
 
-The OTA password is taken from secrets.h and is never printed; values from that
-file are masked in all captured output.
+Uploading over WiFi needs the poller's device password. Put it in a file
+ota_password.txt next to this script (git ignores it): one line, either just the
+password or  #define OTA_PASSWORD "password"  as older versions had it. It is
+never printed.
 """
 import argparse
 import os
@@ -18,15 +20,15 @@ import tempfile
 from pathlib import Path
 
 FQBN = "esp32:esp32:esp32:PartitionScheme=min_spiffs"
-HOSTNAME = "bionny-poller"  # unless secrets.h sets DEVICE_HOSTNAME
+HOST = "bionny-poller.local"
 
 SKETCH = Path(__file__).resolve().parent
-BUILD = Path(tempfile.gettempdir()) / "bionny-build"  # binaries contain secrets
+PASSWORD_FILE = SKETCH / "ota_password.txt"
+BUILD = Path(tempfile.gettempdir()) / "bionny-build"
 LOCAL = Path(os.environ["LOCALAPPDATA"])
 CLI = LOCAL / "Programs/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe"
 CLI_CONFIG = Path.home() / ".arduinoIDE/arduino-cli.yaml"
 ESP32 = LOCAL / "Arduino15/packages/esp32"
-DEFINE = re.compile(r'^\s*#define\s+(\w+)\s+"((?:\\.|[^"\\])*)"', re.M)
 
 
 def newest(folder: Path) -> Path:
@@ -39,40 +41,29 @@ def newest(folder: Path) -> Path:
     return found[-1]
 
 
-def secrets() -> dict[str, str]:
-    path = SKETCH / "secrets.h"
-    if not path.exists():
-        return {}
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return {name: re.sub(r"\\(.)", r"\1", value) for name, value in DEFINE.findall(text)}
+def device_password() -> str:
+    if not PASSWORD_FILE.exists():
+        sys.exit(f"{PASSWORD_FILE.name} is missing: put the device password in it")
+    # Notepad may add a byte order mark and a line end.
+    password = PASSWORD_FILE.read_text(encoding="utf-8-sig", errors="replace").strip("\r\n")
+    if "\n" not in password and password.lstrip().startswith("#define"):
+        line = re.fullmatch(r'\s*#define\s+OTA_PASSWORD\s+"((?:[^"\\]|\\["\\])*)"\s*(?://.*)?',
+                            password)
+        if not line:
+            sys.exit(f'{PASSWORD_FILE.name}: expected  #define OTA_PASSWORD "password"')
+        password = re.sub(r"\\(.)", r"\1", line.group(1))
+    if not password or "\n" in password:
+        sys.exit(f"{PASSWORD_FILE.name} must hold the password on a single line")
+    return password
 
 
-def masked(text: str, values: dict[str, str]) -> str:
-    private = {v for n, v in values.items() if re.search("SSID|PASSWORD|USER", n)}
-    for value in sorted(private, key=len, reverse=True):
-        if len(value) >= 3:
-            text = text.replace(value, "***")
-    return text
-
-
-def run_masked(command: list[str], values: dict[str, str]) -> None:
-    result = subprocess.run(command, capture_output=True, text=True, errors="replace")
-    output = result.stdout + result.stderr
-    if result.returncode and "secrets.h" in output:
-        # compiler messages quote the offending line: show only where it is
-        places = sorted(set(re.findall(r"secrets\.h:(\d+)", output)))
-        sys.exit(f"error in secrets.h, line {', '.join(places) or 'unknown'} (details hidden)")
-    print(masked(output, values).rstrip())
-    if result.returncode:
-        sys.exit(result.returncode)
-
-
-def build(values: dict[str, str]) -> None:
+def build() -> None:
     command = [str(CLI)]
     if CLI_CONFIG.exists():
         command += ["--config-file", str(CLI_CONFIG)]
     command += ["compile", "--fqbn", FQBN, "--build-path", str(BUILD), str(SKETCH)]
-    run_masked(command, values)
+    if subprocess.run(command).returncode:
+        sys.exit("build failed")
 
 
 def upload_usb(port: str) -> None:
@@ -92,16 +83,18 @@ def upload_usb(port: str) -> None:
     sys.exit(subprocess.run(command).returncode)
 
 
-def upload_ota(host: str, values: dict[str, str]) -> None:
-    password = values.get("OTA_PASSWORD", "")
-    if not password:
-        sys.exit("OTA_PASSWORD is not set in secrets.h")
+def upload_ota(host: str) -> None:
+    password = device_password()
     espota = newest(ESP32 / "hardware/esp32") / "tools/espota.py"
-    run_masked(
+    result = subprocess.run(
         [sys.executable, str(espota), "-i", host, "-p", "3232", f"--auth={password}",
          "-f", str(BUILD / "Bionny.ino.bin")],
-        values,
+        capture_output=True, text=True, errors="replace",
     )
+    print((result.stdout + result.stderr).replace(password, "***").rstrip())
+    if result.returncode:
+        sys.exit("upload failed: is the poller on, and the password in "
+                 f"{PASSWORD_FILE.name} the one it has?")
     print("OTA upload finished")
 
 
@@ -110,16 +103,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--usb", metavar="PORT")
-    target.add_argument("--ota", metavar="HOST", nargs="?", const="")
+    target.add_argument("--ota", metavar="HOST", nargs="?", const=HOST)
     args = parser.parse_args()
 
-    values = secrets()
-    build(values)
+    if args.ota:
+        device_password()  # fail before the long build
+    build()
     if args.usb:
         upload_usb(args.usb)
-    elif args.ota is not None:
-        name = values.get("DEVICE_HOSTNAME", HOSTNAME)
-        upload_ota(args.ota or f"{name}.local", values)
+    elif args.ota:
+        upload_ota(args.ota)
 
 
 if __name__ == "__main__":

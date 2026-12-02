@@ -47,6 +47,9 @@ enum Answer { ANSWER_OK, ANSWER_NONE, ANSWER_ERROR };
 static QueueHandle_t replies;
 static StreamBufferHandle_t bigStream;
 static uint8_t bigPayload[BIG_MAX];
+static volatile bool aborted = false;  // set before a restart
+
+void bandAbort() { aborted = true; }
 
 static uint8_t checksum(const uint8_t *frame) {
   uint8_t sum = 0;
@@ -303,7 +306,7 @@ static void measureBloodPressure(NimBLEClient *client, NimBLERemoteCharacteristi
   if (!sendCommand(writer, CMD_MEASURE_START, type, sizeof(type))) return;
 
   const uint32_t start = millis();
-  while (millis() - start < MEASURE_MS && client->isConnected()) {
+  while (millis() - start < MEASURE_MS && client->isConnected() && !aborted) {
     Frame reply;
     const Answer answer = nextReply(CMD_MEASURE_START, reply, 2000);
     if (answer == ANSWER_ERROR) break;
@@ -325,18 +328,19 @@ static void measureBloodPressure(NimBLEClient *client, NimBLERemoteCharacteristi
 }
 
 // Device Information service, firmware revision, printable characters only.
-static String readFirmware(NimBLEClient *client) {
-  String text;
+static void readFirmware(NimBLEClient *client, char *text, size_t size) {
+  size_t length = 0;
+  text[0] = '\0';
   NimBLERemoteService *info = client->getService(NimBLEUUID((uint16_t)0x180A));
-  if (info == nullptr) return text;
+  if (info == nullptr) return;
   NimBLERemoteCharacteristic *revision = info->getCharacteristic(NimBLEUUID((uint16_t)0x2A26));
-  if (revision == nullptr) return text;
+  if (revision == nullptr) return;
   const std::string value = revision->readValue();
   for (char c : value) {
-    if (c >= 32 && c < 127 && c != '"' && c != '\\') text += c;
-    if (text.length() >= 40) break;
+    if (length + 1 >= size) break;
+    if (c >= 32 && c < 127 && c != '"' && c != '\\') text[length++] = c;
   }
-  return text;
+  text[length] = '\0';
 }
 
 // Battery and today's activity must succeed; the rest is added when it works.
@@ -353,7 +357,7 @@ static bool queryBand(NimBLEClient *client, Reading &reading, bool measureBp) {
     return false;
   }
 
-  reading.firmware = readFirmware(client);
+  readFirmware(client, reading.firmware, sizeof(reading.firmware));
 
   Frame reply;
   if (!request(writer, CMD_BATTERY, reply)) return false;
@@ -391,11 +395,33 @@ static bool queryBand(NimBLEClient *client, Reading &reading, bool measureBp) {
   return true;
 }
 
-static bool isBand(const NimBLEAdvertisedDevice *device) {
-  if (strlen(BAND_ADDRESS) > 0) {
-    return strcasecmp(device->getAddress().toString().c_str(), BAND_ADDRESS) == 0;
-  }
+static bool isBand(const NimBLEAdvertisedDevice *device, const char *address) {
+  if (address[0] != '\0') return strcasecmp(device->getAddress().toString().c_str(), address) == 0;
   return device->haveName() && device->getName().rfind(BAND_NAME_PREFIX, 0) == 0;
+}
+
+// Listens for a while; the strongest matching device, or nullptr. The result is
+// valid until the scan results are cleared.
+static const NimBLEAdvertisedDevice *findBand(const char *address) {
+  Serial.println("Scanning for the band ...");
+  NimBLEScan *scan = NimBLEDevice::getScan();
+  scan->setActiveScan(true);  // the name can be in the scan response
+  scan->setInterval(100);     // leave WiFi its share of the radio
+  scan->setWindow(60);
+  NimBLEScanResults results = scan->getResults(SCAN_MS, false);
+
+  const NimBLEAdvertisedDevice *band = nullptr;
+  for (int i = 0; i < results.getCount(); i++) {
+    const NimBLEAdvertisedDevice *device = results.getDevice(i);
+    if (isBand(device, address) && (band == nullptr || device->getRSSI() > band->getRSSI())) {
+      band = device;
+    }
+  }
+  if (band == nullptr) {
+    Serial.printf("Band not found among %d devices (out of range, or connected to the phone?)\n",
+                  results.getCount());
+  }
+  return band;
 }
 
 void bandBegin() {
@@ -404,34 +430,22 @@ void bandBegin() {
   NimBLEDevice::init("");
 }
 
-BandResult bandPoll(Reading &reading, bool measureBp, bool forced) {
-  Serial.println("Scanning for the band ...");
-  NimBLEScan *scan = NimBLEDevice::getScan();
-  scan->setActiveScan(true);  // the name can be in the scan response
-  NimBLEScanResults results = scan->getResults(SCAN_MS, false);
+bool bandScan(const char *address, int &rssi) {
+  const NimBLEAdvertisedDevice *band = findBand(address);
+  rssi = band != nullptr ? band->getRSSI() : 0;
+  NimBLEDevice::getScan()->clearResults();
+  return band != nullptr;
+}
 
-  const NimBLEAdvertisedDevice *band = nullptr;
-  for (int i = 0; i < results.getCount(); i++) {
-    const NimBLEAdvertisedDevice *device = results.getDevice(i);
-    if (isBand(device)) {
-      band = device;
-      break;
-    }
-  }
+bool bandRead(const char *address, Reading &reading, bool measureBp) {
+  aborted = false;
+  const NimBLEAdvertisedDevice *band = findBand(address);
 
   bool ok = false;
-  if (band == nullptr) {
-    Serial.printf("Band not found among %d devices (out of range, or connected to the phone?)\n",
-                  results.getCount());
-  } else {
-    reading.address = band->getAddress().toString().c_str();
+  if (band != nullptr) {
+    strlcpy(reading.address, band->getAddress().toString().c_str(), sizeof(reading.address));
     reading.rssi = band->getRSSI();
-    if (!mqttClaimBand(reading.rssi, forced)) {
-      Serial.printf("Found the band at %d dBm, another poller reads it\n", reading.rssi);
-      scan->clearResults();
-      return BAND_LEFT_TO_OTHER;
-    }
-    Serial.printf("Found %s at %d dBm, connecting ...\n", reading.address.c_str(), reading.rssi);
+    Serial.printf("Found %s at %d dBm, connecting ...\n", reading.address, reading.rssi);
 
     NimBLEClient *client = NimBLEDevice::createClient();
     if (client == nullptr) {
@@ -447,9 +461,8 @@ BandResult bandPoll(Reading &reading, bool measureBp, bool forced) {
       }
       NimBLEDevice::deleteClient(client);  // also disconnects
     }
-    if (!ok) mqttBandDone(false, false);  // free for the others
   }
 
-  scan->clearResults();
-  return ok ? BAND_READ : BAND_FAILED;
+  NimBLEDevice::getScan()->clearResults();
+  return ok;
 }
