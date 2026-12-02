@@ -154,6 +154,21 @@ static void redirect(const String &to) {
   server.send(302, "text/plain", "");
 }
 
+// Why the ESP32 last started, for telling a crash from a power cut.
+static const char *startReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "a restart";
+    case ESP_RST_PANIC: return "a crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "a watchdog reset";
+    case ESP_RST_BROWNOUT: return "a power dip";
+    case ESP_RST_EXT: return "the reset button";
+    default: return "an unknown reason";
+  }
+}
+
 static void handleStatus() {
   if (!settingsComplete(settings)) {
     redirect("/settings");
@@ -186,6 +201,7 @@ static void handleStatus() {
   } else {
     footer = escapeHtml(ownId);
   }
+  footer += " &middot; up " + ageText(millis() / 1000) + ", started after " + startReason();
   body += "<p><small>" + footer +
           " &middot; version " APP_VERSION " &middot; <a href=\"/json\">JSON</a> &middot; "
           "<a href=\"/settings\">Settings</a></small></p>";

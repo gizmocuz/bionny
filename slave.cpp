@@ -36,6 +36,7 @@ static int wanted = 0;  // button: 1 read, 2 with blood pressure
 static uint32_t wantedPress = 0;
 static uint32_t wantedAt = 0;
 static const char *linkStatus = "not contacted yet";
+static uint32_t delivered = 0;  // readings the master has confirmed
 static bool answered = false;
 static uint32_t answeredAt = 0;
 
@@ -52,6 +53,8 @@ bool slaveConnected() { return answered && millis() - answeredAt < CONNECTED_MS;
 String slaveStatus() {
   String text = linkStatus;
   if (answered) text += ", last contact " + ageText((millis() - answeredAt) / 1000) + " ago";
+  text += "; readings delivered: " + String(delivered);
+  if (haveResult) text += " (one waiting to be delivered)";
   return text;
 }
 
@@ -205,7 +208,10 @@ static uint32_t checkIn() {
   answeredAt = millis();
   if (wanted == 2) bpStatus = "asked the master to measure: the result shows on its page";
   wanted = 0;
-  if (haveResult && doc["ack"].as<uint32_t>() == result.job.id) haveResult = false;
+  if (haveResult && doc["ack"].as<uint32_t>() == result.job.id) {
+    haveResult = false;
+    if (result.job.kind == TASK_READ && result.ok) delivered++;
+  }
   timeNew = doc["time"].as<uint32_t>();
   timeNewAt = millis();
   strlcpy(timezoneNew, doc["tz"] | "", sizeof(timezoneNew));
